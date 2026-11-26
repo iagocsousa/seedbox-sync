@@ -16,6 +16,6 @@
   "monitor": {
     "interval_seconds": 60,
     "database": "state.db",
-    "tracker_filters": ["amigos-share.club"]
+    "tracker_filters": ["my-tracker.com"]
   }
 }
