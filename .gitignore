@@ -1,0 +1,27 @@
+# Configuração com credenciais — nunca commitar
+config.json
+
+# Banco de estado local
+state.db
+
+# Logs
+logs/
+
+# Ambiente virtual Python
+.venv/
+
+# Arquivos de setup pessoal (não fazem parte do projeto)
+configure-bazarr.py
+install-bazarr.ps1
+
+# Claude Code local settings (may contain API keys)
+.claude/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Windows
+Thumbs.db
+desktop.ini

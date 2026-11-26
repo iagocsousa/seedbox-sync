@@ -1,0 +1,21 @@
+{
+  "local_transmission": {
+    "url": "http://127.0.0.1:9091/transmission/rpc",
+    "username": "",
+    "password": ""
+  },
+  "seedbox": {
+    "host": "fox.usbx.me",
+    "ssh_port": 22,
+    "rpc_url": "http://fox.usbx.me:17360/transmission/rpc",
+    "username": "your_username",
+    "ssh_password": "your_ssh_password",
+    "rpc_password": "your_transmission_password",
+    "remote_download_dir": "~/downloads/transmission"
+  },
+  "monitor": {
+    "interval_seconds": 60,
+    "database": "state.db",
+    "tracker_filters": ["amigos-share.club"]
+  }
+}
