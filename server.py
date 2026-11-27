@@ -251,6 +251,9 @@ def connect_sftp(cfg: dict[str, Any]) -> tuple[paramiko.SSHClient, paramiko.SFTP
         banner_timeout=25,
         auth_timeout=25,
     )
+    transport = client.get_transport()
+    transport.set_keepalive(15)          # keepalive a cada 15s — detecta conexão morta em idle
+    transport.sock.settimeout(120)       # qualquer operação SFTP bloqueada levanta exceção após 2min
     sftp = client.open_sftp()
     home = sftp.normalize(".")
     configured = ssh_cfg.get("remote_download_dir", "~/downloads/transmission")
