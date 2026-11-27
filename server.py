@@ -366,6 +366,7 @@ def process_torrent(
     sftp: paramiko.SFTPClient,
     remote_download_dir: str,
     conn: sqlite3.Connection,
+    remote_download_trackers: list[str],
 ) -> None:
     torrent_hash = value(torrent, "hashString", "hash_string")
     name = value(torrent, "name", default="(sem nome)")
@@ -380,47 +381,50 @@ def process_torrent(
     if db_status(conn, torrent_hash) == "seeded":
         return
 
-    local_dir = Path(value(torrent, "downloadDir", "download_dir", default=""))
-    files = value(torrent, "files", default=[])
     torrent_file = value(torrent, "torrentFile", "torrent_file")
-
     if not torrent_file:
         raise RuntimeError(
             f"{name}: Transmission não informou torrent_file. "
             "Não vou usar magnet para preservar metadados de trackers privados."
         )
-
     torrent_meta_path = Path(torrent_file)
     if not torrent_meta_path.is_file():
         raise FileNotFoundError(
             f"{name}: arquivo .torrent não encontrado: {torrent_meta_path}"
         )
-    if not files:
-        raise RuntimeError(f"{name}: RPC não retornou a lista de arquivos.")
+
+    # Modo download direto: a seedbox baixa os arquivos diretamente do tracker,
+    # sem upload SFTP. Adequado para torrents freeleech onde não há custo de ratio.
+    is_remote_download = torrent_matches_tracker(torrent, remote_download_trackers)
 
     local_files: list[tuple[Path, str, int]] = []
-    for item in files:
-        relative_name = value(item, "name")
-        length = int(value(item, "length", default=0))
-        if not relative_name:
-            continue
-        # Impede caminhos absolutos ou traversal vindos de nomes de arquivo.
-        normalized = PurePosixPath(relative_name.replace("\\", "/"))
-        if normalized.is_absolute() or any(part in ("..", "") for part in normalized.parts):
-            raise RuntimeError(f"{name}: caminho de arquivo inválido no torrent: {relative_name}")
-        # O nome retornado pelo Transmission é relativo à pasta de download.
-        local_path = local_dir.joinpath(*normalized.parts)
-        if not local_path.is_file():
-            raise FileNotFoundError(
-                f"{name}: arquivo local não existe: {local_path}. "
-                "O Radarr/Sonarr pode tê-lo movido antes da sincronização."
-            )
-        if local_path.stat().st_size != length:
-            raise RuntimeError(
-                f"{name}: tamanho divergente em {local_path} "
-                f"(local={local_path.stat().st_size}, torrent={length})."
-            )
-        local_files.append((local_path, relative_name.replace("\\", "/"), length))
+    if not is_remote_download:
+        local_dir = Path(value(torrent, "downloadDir", "download_dir", default=""))
+        files = value(torrent, "files", default=[])
+        if not files:
+            raise RuntimeError(f"{name}: RPC não retornou a lista de arquivos.")
+        for item in files:
+            relative_name = value(item, "name")
+            length = int(value(item, "length", default=0))
+            if not relative_name:
+                continue
+            # Impede caminhos absolutos ou traversal vindos de nomes de arquivo.
+            normalized = PurePosixPath(relative_name.replace("\\", "/"))
+            if normalized.is_absolute() or any(part in ("..", "") for part in normalized.parts):
+                raise RuntimeError(f"{name}: caminho de arquivo inválido no torrent: {relative_name}")
+            # O nome retornado pelo Transmission é relativo à pasta de download.
+            local_path = local_dir.joinpath(*normalized.parts)
+            if not local_path.is_file():
+                raise FileNotFoundError(
+                    f"{name}: arquivo local não existe: {local_path}. "
+                    "O Radarr/Sonarr pode tê-lo movido antes da sincronização."
+                )
+            if local_path.stat().st_size != length:
+                raise RuntimeError(
+                    f"{name}: tamanho divergente em {local_path} "
+                    f"(local={local_path.stat().st_size}, torrent={length})."
+                )
+            local_files.append((local_path, relative_name.replace("\\", "/"), length))
 
     # Reutiliza o torrent remoto se o hash já estiver cadastrado.
     remote_torrents = remote_rpc.get_torrents()
@@ -440,29 +444,33 @@ def process_torrent(
         duplicate = value(add_result, "torrent-duplicate", "torrent_duplicate")
         remote_match = added or duplicate
         if not remote_match:
-            # Algumas versões retornam o objeto dentro do resultado.
             raise RuntimeError(f"{name}: resposta inesperada ao adicionar torrent: {add_result}")
         logging.info("Torrent cadastrado na seedbox: %s", name)
 
     remote_id = value(remote_match, "id")
-    remote_dir = value(remote_match, "downloadDir", "download_dir", default=remote_download_dir)
 
-    db_set(conn, torrent_hash, name, "uploading")
-    total = len(local_files)
-    for index, (local_path, relative_name, _length) in enumerate(local_files, start=1):
-        safe_remote_parts = PurePosixPath(relative_name).parts
-        if PurePosixPath(relative_name).is_absolute() or any(part in ("..", "") for part in safe_remote_parts):
-            raise RuntimeError(f"{name}: caminho remoto inválido: {relative_name}")
-        remote_path = posixpath.join(remote_dir, *safe_remote_parts)
-        logging.info("[%s/%s] Enviando %s", index, total, relative_name)
-        upload_file(sftp, local_path, remote_path)
-
-    # Solicita verificação dos dados e inicia o torrent para semear.
-    remote_rpc.verify(int(remote_id))
-    time.sleep(2)
-    remote_rpc.start(int(remote_id))
-    db_set(conn, torrent_hash, name, "seeded", f"remote_id={remote_id}")
-    logging.info("Sincronização enviada; verificação/seeding iniciado: %s", name)
+    if is_remote_download:
+        # Inicia o torrent na seedbox — ela baixa diretamente dos peers do tracker.
+        remote_rpc.start(int(remote_id))
+        db_set(conn, torrent_hash, name, "seeded", f"remote_id={remote_id},mode=remote_download")
+        logging.info("Download direto iniciado na seedbox: %s", name)
+    else:
+        # Sobe os arquivos via SFTP e solicita verificação antes de semear.
+        remote_dir = value(remote_match, "downloadDir", "download_dir", default=remote_download_dir)
+        db_set(conn, torrent_hash, name, "uploading")
+        total = len(local_files)
+        for index, (local_path, relative_name, _length) in enumerate(local_files, start=1):
+            safe_remote_parts = PurePosixPath(relative_name).parts
+            if PurePosixPath(relative_name).is_absolute() or any(part in ("..", "") for part in safe_remote_parts):
+                raise RuntimeError(f"{name}: caminho remoto inválido: {relative_name}")
+            remote_path = posixpath.join(remote_dir, *safe_remote_parts)
+            logging.info("[%s/%s] Enviando %s", index, total, relative_name)
+            upload_file(sftp, local_path, remote_path)
+        remote_rpc.verify(int(remote_id))
+        time.sleep(2)
+        remote_rpc.start(int(remote_id))
+        db_set(conn, torrent_hash, name, "seeded", f"remote_id={remote_id}")
+        logging.info("Sincronização enviada; verificação/seeding iniciado: %s", name)
 
     # Remove o torrent local após envio bem-sucedido para liberar espaço em disco.
     local_id = value(torrent, "id")
@@ -489,6 +497,7 @@ def main() -> int:
     db_path = ROOT / monitor_cfg.get("database", "state.db")
 
     tracker_filters: list[str] = monitor_cfg.get("tracker_filters", [])
+    remote_dl_trackers: list[str] = monitor_cfg.get("remote_download_trackers", [])
 
     local_rpc = TransmissionRPC(
         local_cfg["url"],
@@ -506,6 +515,8 @@ def main() -> int:
         logging.info("Seedbox Sync iniciado. Intervalo: %ss. Filtros de tracker: %s", interval, tracker_filters)
     else:
         logging.info("Seedbox Sync iniciado. Intervalo: %ss. Todos os trackers serão sincronizados.", interval)
+    if remote_dl_trackers:
+        logging.info("Modo download direto ativado para: %s", remote_dl_trackers)
 
     while True:
         ssh_client = None
@@ -515,12 +526,17 @@ def main() -> int:
             ssh_client, sftp, remote_dir = connect_sftp(cfg)
             logging.info("Transmission local: %s torrents; destino remoto: %s", len(local_torrents), remote_dir)
 
-            for torrent in local_torrents:
+            # Processa primeiro torrents de download direto (sem SFTP), depois os de upload.
+            def _priority(t: dict[str, Any]) -> int:
+                return 0 if torrent_matches_tracker(t, remote_dl_trackers) else 1
+
+            for torrent in sorted(local_torrents, key=_priority):
                 if not torrent_matches_tracker(torrent, tracker_filters):
                     continue
                 try:
                     process_torrent(
-                        torrent, local_rpc, remote_rpc, sftp, remote_dir, conn
+                        torrent, local_rpc, remote_rpc, sftp, remote_dir, conn,
+                        remote_dl_trackers,
                     )
                 except Exception as exc:
                     name = value(torrent, "name", default="(sem nome)")

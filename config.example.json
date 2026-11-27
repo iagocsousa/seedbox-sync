@@ -16,6 +16,7 @@
   "monitor": {
     "interval_seconds": 60,
     "database": "state.db",
-    "tracker_filters": ["my-tracker.com"]
+    "tracker_filters": ["my-tracker.com"],
+    "remote_download_trackers": []
   }
 }
